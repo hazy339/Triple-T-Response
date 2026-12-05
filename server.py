@@ -12,6 +12,8 @@ INDEX_FILE = BASE_DIR / "index.html"
 MAX_BODY_BYTES = 32_768  # 32 KB
 ACCESS_TOKEN = os.getenv("WARROOM_ACCESS_TOKEN", "").strip()
 
+host = os.getenv("WARROOM_HOST", "0.0.0.0")
+port = int(os.getenv("PORT", os.getenv("WARROOM_PORT", "8000")))
 
 class WarRoomHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
