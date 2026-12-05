@@ -1,17 +1,43 @@
 import json
 import os
 import re
-from datetime import datetime, timezone, timedelta
+import time
+from datetime import datetime, timedelta, timezone
 
 IST = timezone(timedelta(hours=5, minutes=30))
+
+_SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"), "[REDACTED_EMAIL]"),
+    (re.compile(r"(?<!\w)(?:\+?\d[\d\s\-]{7,}\d)(?!\w)"), "[REDACTED_PHONE]"),
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "[REDACTED_IP]"),
+    (
+        re.compile(r"\b(?:AIza[0-9A-Za-z\-_]{20,}|sk-[0-9A-Za-z\-_]{20,}|AQ\.[0-9A-Za-z\-_]{20,})\b"),
+        "[REDACTED_API_KEY]",
+    ),
+    (
+        re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key|bearer)\b\s*[:=]\s*\S+"),
+        r"\1=[REDACTED]",
+    ),
+]
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Masks emails, phone numbers, IPv4 addresses, API keys, and secret assignments."""
+    if not text:
+        return ""
+    cleaned = text
+    for pattern, replacement in _SENSITIVE_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
 
 
 def _now_ist_iso() -> str:
     return datetime.now(IST).isoformat(timespec="seconds")
 
 
-def _fallback_classify(description: str) -> dict:
-    text = description.lower()
+def _fallback_classify(description: str, anonymize: bool = True) -> dict:
+    source_text = redact_sensitive_text(description) if anonymize else description
+    text = source_text.lower()
     inc_id = "INC-" + datetime.now(IST).strftime("%Y%m%d-%H%M%S")
 
     if any(k in text for k in ["ransomware", "encrypted", "locked files", "ransom"]):
@@ -51,7 +77,7 @@ def _fallback_classify(description: str) -> dict:
             "Verify system integrity before returning service to normal operation",
         ]
 
-    clean_snippet = re.sub(r"\s+", " ", description.strip())[:180]
+    clean_snippet = re.sub(r"\s+", " ", source_text.strip())[:180]
     actions = [
         {
             "id": f"ACT-{i + 1}",
@@ -75,11 +101,13 @@ def _fallback_classify(description: str) -> dict:
     }
 
 
-def _call_llm_json(description: str) -> dict | None:
+def _call_llm_json(description: str, anonymize: bool = True) -> dict | None:
     """Calls Gemini to return structured incident classification and response steps."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         return None
+
+    prompt_input = redact_sensitive_text(description) if anonymize else description
 
     try:
         from google import genai
@@ -94,37 +122,48 @@ def _call_llm_json(description: str) -> dict | None:
             "'category' (short string), "
             "'summary' (2-3 sentence overview), and "
             "'steps' (array of 4-5 concrete, prioritized response actions).\n\n"
-            f"Incident report:\n{description}"
+            f"Incident report:\n{prompt_input}"
         )
 
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-            ),
-        )
+        response = None
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                    ),
+                )
+                break
+            except Exception as exc:
+                msg = str(exc)
+                if ("503" in msg or "UNAVAILABLE" in msg) and attempt < 2:
+                    time.sleep(1 + attempt)
+                    continue
+                raise
 
-        raw_text = (response.text or "").strip()
+        raw_text = (response.text or "").strip() if response else ""
         if not raw_text:
             return None
 
-        parsed = json.loads(raw_text)
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(cleaned)
         return parsed if isinstance(parsed, dict) else None
     except Exception as exc:
         print("LLM error:", type(exc).__name__, exc)
         return None
 
 
-def analyze_incident(description: str) -> dict:
+def analyze_incident(description: str, anonymize: bool = True) -> dict:
     if not description or not description.strip():
-        return _fallback_classify("Empty or unverified security alert")
+        return _fallback_classify("Empty or unverified security alert", anonymize=anonymize)
 
-    llm_data = _call_llm_json(description)
+    llm_data = _call_llm_json(description, anonymize=anonymize)
     if not llm_data:
-        return _fallback_classify(description)
+        return _fallback_classify(description, anonymize=anonymize)
 
-    base = _fallback_classify(description)
+    base = _fallback_classify(description, anonymize=anonymize)
     severity = llm_data.get("severity", base["severity"])
     if severity not in {"Low", "Medium", "High", "Critical"}:
         severity = base["severity"]
@@ -134,7 +173,7 @@ def analyze_incident(description: str) -> dict:
         actions = [
             {
                 "id": f"ACT-{i + 1}",
-                "step": str(s).strip(),
+                "step": redact_sensitive_text(str(s).strip()) if anonymize else str(s).strip(),
                 "done": False,
                 "completed_at_ist": None,
             }
@@ -144,12 +183,20 @@ def analyze_incident(description: str) -> dict:
     else:
         actions = base["actions"]
 
+    title = str(llm_data.get("title") or base["title"]).strip()
+    category = str(llm_data.get("category") or base["category"]).strip()
+    summary = str(llm_data.get("summary") or base["summary"]).strip()
+    if anonymize:
+        title = redact_sensitive_text(title)
+        category = redact_sensitive_text(category)
+        summary = redact_sensitive_text(summary)
+
     return {
         "incident_id": base["incident_id"],
-        "title": str(llm_data.get("title") or base["title"]).strip(),
+        "title": title,
         "severity": severity,
-        "category": str(llm_data.get("category") or base["category"]).strip(),
-        "summary": str(llm_data.get("summary") or base["summary"]).strip(),
+        "category": category,
+        "summary": summary,
         "created_at_ist": base["created_at_ist"],
         "source": "llm",
         "actions": actions,
