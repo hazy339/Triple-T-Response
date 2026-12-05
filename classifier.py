@@ -76,15 +76,44 @@ def _fallback_classify(description: str) -> dict:
 
 
 def _call_llm_json(description: str) -> dict | None:
-    """Optional LLM hook: reads API key from environment, never hardcodes secrets."""
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")
+    """Calls Gemini to return structured incident classification and response steps."""
+    api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         return None
 
-    # Wire your chosen SDK or HTTP call here, instructing the model to return
-    # JSON matching: title, severity (Low|Medium|High|Critical), category, summary, steps (list of strings).
-    # Return None if network/quota fails so _fallback_classify runs cleanly.
-    return None
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+        prompt = (
+            "You are a cybersecurity incident response assistant. "
+            "Analyze the reported security incident and return ONLY valid JSON with keys: "
+            "'title' (short string), "
+            "'severity' (one of: Low, Medium, High, Critical), "
+            "'category' (short string), "
+            "'summary' (2-3 sentence overview), and "
+            "'steps' (array of 4-5 concrete, prioritized response actions).\n\n"
+            f"Incident report:\n{description}"
+        )
+
+        response = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+            ),
+        )
+
+        raw_text = (response.text or "").strip()
+        if not raw_text:
+            return None
+
+        parsed = json.loads(raw_text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception as exc:
+        print("LLM error:", type(exc).__name__, exc)
+        return None
 
 
 def analyze_incident(description: str) -> dict:
