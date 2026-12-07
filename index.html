@@ -793,12 +793,20 @@
       if (!raw) return;
 
       try {
+        const anonEl = document.getElementById('anonymizeToggle'); // or your actual toggle ID
+        const anonymize = anonEl ? Boolean(anonEl.checked) : true;
+
         const res = await fetch('/api/triage', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ description: raw }),
+          body: JSON.stringify({ description: raw, anonymize }),
         });
-        if (!res.ok) throw new Error('Triage API failed');
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || `Request failed (${res.status})`);
+        }
+
         const triaged = await res.json();
         triaged.victim = triaged.victim || 'Reported Endpoint / User';
         triaged.cause = triaged.cause || `Detected ${triaged.category || 'Security'} indicator`;

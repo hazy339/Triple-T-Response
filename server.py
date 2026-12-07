@@ -1,6 +1,10 @@
 import hmac
 import json
 import os
+import threading
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -12,15 +16,70 @@ INDEX_FILE = BASE_DIR / "index.html"
 MAX_BODY_BYTES = 32_768  # 32 KB
 ACCESS_TOKEN = os.getenv("WARROOM_ACCESS_TOKEN", "").strip()
 
-host = os.getenv("WARROOM_HOST", "0.0.0.0")
-port = int(os.getenv("PORT", os.getenv("WARROOM_PORT", "8000")))
+# Configurable usage caps (override via environment variables on Render/Fly.io)
+WINDOW_SECONDS = int(os.getenv("RATE_WINDOW_SECONDS", "60"))
+MAX_PER_IP_PER_WINDOW = int(os.getenv("MAX_PER_IP_PER_WINDOW", "10"))
+MAX_PER_IP_PER_DAY = int(os.getenv("MAX_PER_IP_PER_DAY", "25"))
+MAX_GLOBAL_LLM_PER_DAY = int(os.getenv("MAX_GLOBAL_LLM_PER_DAY", "150"))
+
+IST = timezone(timedelta(hours=5, minutes=30))
+_USAGE_LOCK = threading.Lock()
+_IP_WINDOW_HITS: dict[str, deque[float]] = defaultdict(deque)
+_IP_DAILY_HITS: dict[tuple[str, str], int] = defaultdict(int)
+_GLOBAL_LLM_DAILY: dict[str, int] = defaultdict(int)
+
+
+def _today_ist() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+def _check_and_record_quota(client_ip: str) -> tuple[bool, int, bool]:
+    """
+    Returns (allowed, retry_after_seconds, allow_llm).
+    Enforces per-IP burst + daily limits, and caps total daily LLM calls.
+    """
+    now = time.monotonic()
+    day_key = _today_ist()
+
+    with _USAGE_LOCK:
+        # 1. Sliding window per IP
+        hits = _IP_WINDOW_HITS[client_ip]
+        while hits and (now - hits[0]) > WINDOW_SECONDS:
+            hits.popleft()
+
+        if len(hits) >= MAX_PER_IP_PER_WINDOW:
+            retry_after = max(1, int(WINDOW_SECONDS - (now - hits[0])))
+            return False, retry_after, False
+
+        # 2. Daily cap per IP
+        ip_day_key = (day_key, client_ip)
+        if _IP_DAILY_HITS[ip_day_key] >= MAX_PER_IP_PER_DAY:
+            return False, 3600, False
+
+        hits.append(now)
+        _IP_DAILY_HITS[ip_day_key] += 1
+
+        # 3. Global daily LLM call cap (falls back to rule_fallback if exceeded)
+        if _GLOBAL_LLM_DAILY[day_key] < MAX_GLOBAL_LLM_PER_DAY:
+            _GLOBAL_LLM_DAILY[day_key] += 1
+            allow_llm = True
+        else:
+            allow_llm = False
+
+        return True, 0, allow_llm
+
 
 class WarRoomHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args) -> None:
-        # Avoid logging full query strings or sensitive request bodies to stdout
-        print(f"[HTTP] {self.address_string()} - {format % args}")
+        print(f"[HTTP] {self._client_ip()} - {format % args}")
+
+    def _client_ip(self) -> str:
+        forwarded = self.headers.get("X-Forwarded-For", "").strip()
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        return self.client_address[0]
 
     def _set_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -28,17 +87,31 @@ class WarRoomHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
 
-    def _send_bytes(self, body: bytes, content_type: str, status: int = 200) -> None:
+    def _send_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = 200,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self._set_security_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_json(self, payload: dict, status: int = 200) -> None:
+    def _send_json(
+        self,
+        payload: dict,
+        status: int = 200,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(body, "application/json; charset=utf-8", status=status)
+        self._send_bytes(body, "application/json; charset=utf-8", status=status, extra_headers=extra_headers)
 
     def _authorized(self) -> bool:
         if not ACCESS_TOKEN:
@@ -73,12 +146,19 @@ class WarRoomHandler(BaseHTTPRequestHandler):
             if not INDEX_FILE.exists():
                 self._send_json({"error": "Frontend file not found"}, status=404)
                 return
-            html_bytes = INDEX_FILE.read_bytes()
-            self._send_bytes(html_bytes, "text/html; charset=utf-8", status=200)
+            self._send_bytes(INDEX_FILE.read_bytes(), "text/html; charset=utf-8", status=200)
             return
 
         if path == "/health":
-            self._send_json({"status": "ok"}, status=200)
+            with _USAGE_LOCK:
+                used_today = _GLOBAL_LLM_DAILY[_today_ist()]
+            self._send_json(
+                {
+                    "status": "ok",
+                    "llm_quota_remaining_today": max(0, MAX_GLOBAL_LLM_PER_DAY - used_today),
+                },
+                status=200,
+            )
             return
 
         self._send_json({"error": "Not found"}, status=404)
@@ -96,12 +176,22 @@ class WarRoomHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/triage":
+                allowed, retry_after, allow_llm = _check_and_record_quota(self._client_ip())
+                if not allowed:
+                    self._send_json(
+                        {"error": "API usage cap reached. Please try again later."},
+                        status=429,
+                        extra_headers={"Retry-After": str(retry_after)},
+                    )
+                    return
+
                 description = str(payload.get("description") or "").strip()
                 anonymize = bool(payload.get("anonymize", True))
                 if not description:
                     self._send_json({"error": "description is required"}, status=400)
                     return
-                incident = analyze_incident(description[:4000], anonymize=anonymize)
+
+                incident = analyze_incident(description[:4000], anonymize=anonymize, allow_llm=allow_llm)
                 self._send_json(incident, status=200)
                 return
 
@@ -135,8 +225,8 @@ class WarRoomHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    host = os.getenv("WARROOM_HOST", "127.0.0.1")
-    port = int(os.getenv("WARROOM_PORT", "8000"))
+    host = os.getenv("WARROOM_HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", os.getenv("WARROOM_PORT", "8000")))
     server = ThreadingHTTPServer((host, port), WarRoomHandler)
     print(f"War Room listening on http://{host}:{port}")
     try:

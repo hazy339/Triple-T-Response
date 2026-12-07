@@ -155,11 +155,11 @@ def _call_llm_json(description: str, anonymize: bool = True) -> dict | None:
         return None
 
 
-def analyze_incident(description: str, anonymize: bool = True) -> dict:
+def analyze_incident(description: str, anonymize: bool = True, allow_llm: bool = True) -> dict:
     if not description or not description.strip():
         return _fallback_classify("Empty or unverified security alert", anonymize=anonymize)
 
-    llm_data = _call_llm_json(description, anonymize=anonymize)
+    llm_data = _call_llm_json(description, anonymize=anonymize) if allow_llm else None
     if not llm_data:
         return _fallback_classify(description, anonymize=anonymize)
 
